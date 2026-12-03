@@ -40,7 +40,7 @@ except ImportError:  # pragma: no cover
     print("\n❌ ไม่พบ numpy — เปิดแอพผ่าน start.command (Mac) หรือ start.bat (Windows) เพื่อให้ติดตั้งให้อัตโนมัติ\n")
     sys.exit(1)
 
-VERSION = "2.0.1"
+VERSION = "2.0.2"
 APP_DIR = Path(__file__).resolve().parent
 PORT = int(os.environ.get("GAMECUT_PORT", "8765"))
 IS_MAC = platform.system() == "Darwin"
@@ -1225,7 +1225,10 @@ def main():
                                     else "ติดตั้งก่อนด้วยคำสั่ง:  brew install ffmpeg") + "\n")
         sys.exit(1)
     port = PORT
+    RESERVED = {8770, 8790, 8791}  # v2.0.2: ช่องของแอปแมว / post-doc — ห้ามเลื่อนไปนั่งทับ
     for _ in range(20):
+        while port in RESERVED:
+            port += 1
         try:
             srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
             break
