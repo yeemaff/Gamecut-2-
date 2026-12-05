@@ -40,7 +40,7 @@ except ImportError:  # pragma: no cover
     print("\n❌ ไม่พบ numpy — เปิดแอพผ่าน start.command (Mac) หรือ start.bat (Windows) เพื่อให้ติดตั้งให้อัตโนมัติ\n")
     sys.exit(1)
 
-VERSION = "2.0.2"
+VERSION = "2.1.0"
 APP_DIR = Path(__file__).resolve().parent
 PORT = int(os.environ.get("GAMECUT_PORT", "8765"))
 IS_MAC = platform.system() == "Darwin"
@@ -62,7 +62,7 @@ VIDEO_EXT = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".flv", ".ts", ".m
 STD_FPS = [23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60, 90, 100, 119.88, 120, 144, 165, 240]
 FPS_F = 5                     # วิเคราะห์ภาพ 5 เฟรมต่อวินาที
 AN_W, AN_H = 64, 36           # ขนาดภาพที่ใช้วิเคราะห์
-ANALYSIS_VER = "a2"
+ANALYSIS_VER = "a3"             # a3: เพิ่มลายเซ็นภาพ (sig) ไว้กันช็อตหน้าตาซ้ำ
 FRAMES = {"1080x1920": (1080, 1920), "1080x1080": (1080, 1080)}
 
 DEFAULT_SETTINGS = {
@@ -298,7 +298,7 @@ def analyze_file(src: dict, report) -> dict:
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     fsz = AN_W * AN_H * 3
     per = 250
-    motion, bright, sat, detail, hdiff = [], [], [], [], []
+    motion, bright, sat, detail, hdiff, sig = [], [], [], [], [], []
     prev_g, prev_h = None, None
     wts = np.array([0.299, 0.587, 0.114], np.float32)
     count = 0
@@ -315,6 +315,7 @@ def analyze_file(src: dict, report) -> dict:
             mx, mn = rgb.max(axis=3), rgb.min(axis=3)
             sat.append(((mx - mn) / (mx + 1e-3)).mean(axis=(1, 2)))
             bright.append(g.mean(axis=(1, 2)))
+            sig.append(rgb.reshape(n, 4, AN_H // 4, 4, AN_W // 4, 3).mean(axis=(2, 4)).reshape(n, 48))  # สีเฉลี่ยตาราง 4×4
             detail.append(np.abs(np.diff(g, axis=2)).mean(axis=(1, 2)) + np.abs(np.diff(g, axis=1)).mean(axis=(1, 2)))
             seq = np.concatenate([prev_g[None], g]) if prev_g is not None else np.concatenate([g[:1], g])
             motion.append(np.abs(np.diff(seq, axis=0)).mean(axis=(1, 2)))
@@ -336,7 +337,7 @@ def analyze_file(src: dict, report) -> dict:
     if at:
         at.join()
     feat = {k: np.concatenate(v).astype(np.float32) for k, v in
-            (("motion", motion), ("bright", bright), ("sat", sat), ("detail", detail), ("hdiff", hdiff))}
+            (("motion", motion), ("bright", bright), ("sat", sat), ("detail", detail), ("hdiff", hdiff), ("sig", sig))}
     n = len(feat["motion"])
     a = audio.get("audio")
     if a is None or len(a) == 0:
@@ -397,12 +398,46 @@ def score_file(src: dict, feat: dict) -> dict:
     else:
         score = 0.72 * mz + 0.16 * dz + 0.12 * sz
     score = np.where(bad, -6.0, score).astype(np.float32)
-    return {"score": score, "bad": bad, "cut": feat["cut"].astype(bool), "n": n, "audio": audio_ok}
+    return {"score": score, "bad": bad, "cut": feat["cut"].astype(bool), "n": n, "audio": audio_ok,
+            "sig": feat.get("sig"), "aud": _movavg(a, 2) if audio_ok else None}
 
 
 # ───────────────────────────── 2) คัดช็อต ─────────────────────────────
 
 MIN_GAP = 2.0   # ช็อตห่างกันอย่างน้อย (วินาที) — กันได้ช็อตต่อเนื่องที่แทบเหมือนกัน
+PEAK_W = 0.25   # v2.1: ช่วงที่มีจุดพีคชัด (ระเบิด/โดนตี) ได้คะแนนเพิ่ม เทียบกับช่วงที่ขยับเยอะเท่าๆ กันทั้งช่วง
+SIM_W, SIM_D = 1.2, 0.05   # v2.1: หักคะแนนช่วงที่ภาพหน้าตาเหมือนช็อตที่เลือกไปแล้ว (ระยะสีเฉลี่ยตาราง 4×4)
+SNAP = 1.0      # v2.1: ขยับหัว/ท้ายช็อตได้ไม่เกิน 1 วิ ไปที่จุดตัดฉากหรือช่วงเสียงเบา
+
+
+def _snap_edges(L, R, a, bmax, n, blocked, cut, cc, aud):
+    """ขยับหัว/ท้ายช็อตไปที่จุดตัดฉาก หรือช่วงที่เสียงเบาที่สุดใกล้ๆ — ไม่เริ่ม/จบกลางเสียงระเบิดหรือกลางประโยค"""
+    k = int(round(SNAP * FPS_F))
+    ref = float(np.median(aud)) if aud is not None else 0.0
+
+    def cost(i, d, edge):
+        c = 0.12 * abs(d)                                  # ยิ่งขยับไกลยิ่งเสียคะแนน
+        if 0 < i < n and cut[i]:
+            return c - 3.0                                 # ตรงจุดตัดฉากพอดี = ดีที่สุด
+        if aud is not None:
+            j = min(n - 1, max(0, i if edge == "s" else i - 1))
+            c += (float(aud[j]) - ref) / 8.0               # เบากว่าค่ากลางของไฟล์ = ดี
+        return c
+
+    def ok(s0, e0):
+        if s0 < 0 or e0 > n or e0 - s0 < a or e0 - s0 > bmax:
+            return False
+        if blocked[s0:e0].any():
+            return False
+        return (cc[e0] - cc[s0 + 1]) == 0 if e0 > s0 + 1 else True   # ห้ามมีจุดตัดฉากกลางช็อต
+
+    bs = min(range(L - k, L + k + 1), key=lambda s0: cost(s0, s0 - L, "s") if ok(s0, R) else 1e9)
+    if not ok(bs, R):
+        bs = L
+    be = min(range(R - k, R + k + 1), key=lambda e0: cost(e0, e0 - R, "e") if ok(bs, e0) else 1e9)
+    if not ok(bs, be):
+        be = R
+    return bs, be
 
 
 def _spread(src: dict):
@@ -433,7 +468,8 @@ def pick_shots(src: dict, sc: dict, keep: list = None, need: float = None, max_n
     cc = np.cumsum(np.concatenate([[0], cut.astype(np.int64)]))
     win = (c[a:] - c[:-a]) / a                                   # index i = ช่วง [i, i+a)
     inner = cc[a:] - cc[:-a] - cut[: n - a + 1].astype(np.int64)  # จุดตัดที่อยู่ใน (i, i+a)
-    win = win - 1.5 * inner
+    pk = np.lib.stride_tricks.sliding_window_view(smooth, a).max(axis=1)
+    win = win + PEAK_W * np.maximum(0.0, pk - win) - 1.5 * inner
     blocked_base = bad.copy()
     for r in src.get("rejected", []):
         blocked_base[int(r[0] * FPS_F): int(math.ceil(r[1] * FPS_F))] = True
@@ -442,9 +478,20 @@ def pick_shots(src: dict, sc: dict, keep: list = None, need: float = None, max_n
     rf = radius * FPS_F
     pen = np.zeros(len(win), np.float32)
 
+    sig = sc.get("sig")
+    wsig = None
+    if sig is not None and len(sig) == n:
+        cs = np.cumsum(np.concatenate([np.zeros((1, sig.shape[1])), sig.astype(np.float64)]), axis=0)
+        wsig = ((cs[a:] - cs[:-a]) / a).astype(np.float32)     # สีเฉลี่ยของแต่ละหน้าต่าง
+
     def add_penalty(x):
         c0 = (x["start"] + x["end"]) / 2 * FPS_F
         pen[:] += (w_pen * np.exp(-((centers - c0) / rf) ** 2)).astype(np.float32)
+        if wsig is not None:                                   # ภาพหน้าตาเหมือนช็อตนี้ = หักคะแนน (อยู่ห่างกันแค่ไหนก็ตาม)
+            i0, i1 = int(x["start"] * FPS_F), max(int(x["start"] * FPS_F) + 1, int(math.ceil(x["end"] * FPS_F)))
+            ps = sig[i0:min(n, i1)].mean(axis=0)
+            d = np.abs(wsig - ps).mean(axis=1)
+            pen[:] += (SIM_W * np.exp(-(d / SIM_D) ** 2)).astype(np.float32)
 
     picks = list(keep)
     for x in picks:
@@ -480,6 +527,7 @@ def pick_shots(src: dict, sc: dict, keep: list = None, need: float = None, max_n
                 R += 1
             else:
                 L -= 1
+        L, R = _snap_edges(L, R, a, bmax, n, blocked, cut, cc, sc.get("aud"))
         peak = L + int(np.argmax(smooth[L:R]))
         st, en = L / FPS_F, min(R / FPS_F, src["duration"] - 0.05)
         shot = {"start": round(st, 2), "end": round(en, 2), "peak": round(peak / FPS_F, 2),
